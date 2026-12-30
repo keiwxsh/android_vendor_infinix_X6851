@@ -1,0 +1,109 @@
+name: Ekstrak metadata OTA X6851
+
+on:
+  workflow_dispatch:
+    inputs:
+      full_url:
+        description: URL OTA full (basis .130)
+        required: true
+        default: https://android.googleapis.com/packages/ota-api/package/e2e0ffe348757c6911a63f090431c25ac198b320.zip
+      inc_url:
+        description: URL OTA incremental (.160), isi "-" untuk skip
+        required: true
+        default: https://android.googleapis.com/packages/ota-api/package/afa509a5177b868c14135a71865016eb75162101.zip
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      FULL: ${{ inputs.full_url }}
+      INC: ${{ inputs.inc_url }}
+      PARTS: system system_ext product vendor odm vendor_boot vendor_dlkm system_dlkm odm_dlkm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Alat
+        run: |
+          df -h /
+          sudo apt-get update -qq
+          sudo apt-get install -y lz4 erofs-utils e2fsprogs python3
+          cargo install --locked --git https://github.com/rhythmcache/payload-dumper-rust --rev 599e9953f841c9d4c4243b3d0e296eb3af231f65
+      - name: Ekstrak OTA full
+        run: |
+          curl -fsSL --retry 3 -o full.zip "$FULL"
+          ls -lh full.zip
+          payload_dumper full.zip --list | tee full_list.txt | head -100
+          mkdir -p old
+          for p in $PARTS; do
+            if grep -qw "$p" full_list.txt; then
+              echo "== full: $p =="
+              payload_dumper full.zip -i "$p" -o old
+            else
+              echo "$p tidak ada di OTA full"
+            fi
+          done
+          rm -f full.zip
+          ls -lh old
+          df -h /
+      - name: Terapkan incremental
+        if: ${{ inputs.inc_url != '-' }}
+        run: |
+          curl -fsSL --retry 3 -o inc.zip "$INC"
+          unzip -p inc.zip META-INF/com/android/metadata > metadata.txt 2>/dev/null || true
+          payload_dumper inc.zip --list | tee inc_list.txt | head -100
+          mkdir -p img
+          for p in $PARTS; do
+            [ -f "old/$p.img" ] || continue
+            if grep -qw "$p" inc_list.txt; then
+              echo "== incremental: $p =="
+              payload_dumper inc.zip -i "$p" --source-dir old -o img
+              rm -f "old/$p.img"
+            else
+              echo "$p tidak berubah -> copy dari full"
+              mv "old/$p.img" "img/$p.img"
+            fi
+            test -s "img/$p.img"
+          done
+          rm -rf inc.zip old
+          ls -lh img
+          df -h /
+      - name: Tanpa incremental
+        if: ${{ inputs.inc_url == '-' }}
+        run: mv old img
+      - name: Metadata & daftar file
+        run: |
+          mkdir -p meta
+          cp full_list.txt inc_list.txt metadata.txt meta/ 2>/dev/null || true
+          (cd img && sha256sum *.img > ../meta/images.sha256 && ls -l *.img > ../meta/images.size)
+          for p in system system_ext product vendor odm; do
+            if [ -f "img/$p.img" ]; then
+              rm -rf "fs/$p" && mkdir -p "fs/$p"
+              if ! fsck.erofs --extract="fs/$p" "img/$p.img" >/dev/null 2>&1; then
+                debugfs -R "rdump / fs/$p" "img/$p.img" >/dev/null 2>&1 || true
+              fi
+              python3 scripts/summarize_partition.py "fs/$p" "$p" meta
+              rm -rf "fs/$p"
+            fi
+          done
+          echo "=== top-level isi partition ===" | tee meta/summary.txt
+          for p in system system_ext product vendor odm; do
+            [ -f "meta/files-$p.tsv" ] || continue
+            awk -F'\t' '$1=="F"{print $2}' "meta/files-$p.tsv" | cut -d/ -f1 | sort | uniq -c | sort -rn | head -25 | sed "s/^/$p: /" | tee -a meta/summary.txt
+            echo "$p: $(wc -l < meta/files-$p.tsv) entries, total $(awk -F'\t' '$1=="F"{s+=$3}END{printf "%.1f MiB\n", s/1048576}' meta/files-$p.tsv)" | tee -a meta/summary.txt
+            echo "$p file >50MiB:" | tee -a meta/summary.txt
+            awk -F'\t' '$1=="F" && $3>52428800 {printf "  %8.1f MiB %s\n", $3/1048576, $2}' "meta/files-$p.tsv" | sort -rn | head -40 | tee -a meta/summary.txt
+          done
+          echo "=== ukuran meta ==="
+          du -sh meta
+          find meta -maxdepth 1 -type f -exec ls -lh {} \; | head -30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meta-160
+          path: meta/
+          retention-days: 30
+      - name: Bersihkan
+        if: always()
+        run: rm -rf full.zip inc.zip old img fs
