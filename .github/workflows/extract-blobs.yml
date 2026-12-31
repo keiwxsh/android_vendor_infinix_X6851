@@ -1,0 +1,149 @@
+name: Ekstrak blob vendor X6851
+
+on:
+  workflow_dispatch:
+    inputs:
+      full_url:
+        description: URL OTA full (basis .130)
+        required: true
+        default: https://android.googleapis.com/packages/ota-api/package/e2e0ffe348757c6911a63f090431c25ac198b320.zip
+      inc_url:
+        description: URL OTA incremental (.160), isi "-" untuk skip
+        required: true
+        default: https://android.googleapis.com/packages/ota-api/package/afa509a5177b868c14135a71865016eb75162101.zip
+      release_tag:
+        description: Tag release asset blob
+        required: true
+        default: blobs-16.3.0.160
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      FULL: ${{ inputs.full_url }}
+      INC: ${{ inputs.inc_url }}
+      TAG: ${{ inputs.release_tag }}
+      PARTS: vendor odm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Alat ekstraksi
+        run: |
+          df -h /
+          sudo apt-get update -qq
+          sudo apt-get install -y lz4 erofs-utils e2fsprogs zstd
+          if [ ! -x "$HOME/.cargo/bin/payload_dumper" ]; then
+            cargo install --locked --git https://github.com/rhythmcache/payload-dumper-rust --rev 599e9953f841c9d4c4243b3d0e296eb3af231f65
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Ekstrak OTA full (.130)
+        run: |
+          curl -fsSL --retry 3 -o full.zip "$FULL"
+          ls -lh full.zip
+          payload_dumper full.zip --list | tee full_list.txt | head -100
+          mkdir -p old
+          for p in $PARTS; do
+            echo "== full: $p =="
+            payload_dumper full.zip -i "$p" -o old
+            test -s "old/$p.img"
+          done
+          rm -f full.zip
+          ls -lh old
+          df -h /
+
+      - name: Terapkan incremental (.160)
+        if: ${{ inputs.inc_url != '-' }}
+        run: |
+          curl -fsSL --retry 3 -o inc.zip "$INC"
+          payload_dumper inc.zip --list | tee inc_list.txt | head -100
+          mkdir -p img
+          for p in $PARTS; do
+            echo "== incremental: $p =="
+            payload_dumper inc.zip -i "$p" --source-dir old -o img
+            rm -f "old/$p.img"
+            test -s "img/$p.img"
+          done
+          rm -rf inc.zip old
+          ls -lh img
+          df -h /
+
+      - name: Tanpa incremental
+        if: ${{ inputs.inc_url == '-' }}
+        run: mv old img
+
+      - name: Ekstrak filesystem vendor + odm
+        run: |
+          mkdir -p dump fs
+          for p in $PARTS; do
+            echo "== fsck.erofs: $p =="
+            rm -rf "fs/$p" && mkdir -p "fs/$p"
+            fsck.erofs --extract="fs/$p" "img/$p.img"
+            test -d "fs/$p/etc"
+          done
+          mv fs/vendor dump/vendor
+          mv fs/odm dump/odm
+          rm -rf fs img
+          du -sh dump dump/*
+          df -h /
+
+      - name: Jalankan extract-utils
+        run: |
+          mkdir -p aosp/tools aosp/device/infinix aosp/vendor/infinix/X6851
+          git clone --depth 1 -b lineage-23.0 https://github.com/LineageOS/android_tools_extract-utils.git aosp/tools/extract-utils
+          git clone --depth 1 https://github.com/keiwxsh/android_device_infinix_X6851.git aosp/device/infinix/X6851
+          cd aosp/device/infinix/X6851
+          PYTHONPATH=../../../tools/extract-utils python3 extract-files.py --keep-dump "$GITHUB_WORKSPACE/dump" 2>&1 | tee "$GITHUB_WORKSPACE/extract.log"
+          test -s ../../../vendor/infinix/X6851/X6851-vendor.mk
+
+      - name: Salin makefile hasil generate
+        run: |
+          cp aosp/vendor/infinix/X6851/{Android.bp,Android.mk,X6851-vendor.mk,BoardConfigVendor.mk} .
+          test -s Android.bp
+          grep -q 'proprietary/' Android.bp || true
+          du -sh aosp/vendor/infinix/X6851/proprietary
+          ls -lh Android.bp Android.mk X6851-vendor.mk BoardConfigVendor.mk
+
+      - name: Kompres blob dan pecah < 1.4 GiB
+        run: |
+          cd aosp/vendor/infinix/X6851
+          set -o pipefail
+          tar -I 'zstd -T0 -3' -cf - proprietary | split -b 1400M - "$GITHUB_WORKSPACE/blobs-160.tar.zst.part-"
+          cd "$GITHUB_WORKSPACE"
+          sha256sum blobs-160.tar.zst.part-* > SHA256SUMS
+          ls -lh blobs-160.tar.zst.part-* SHA256SUMS
+          df -h /
+
+      - name: Upload asset ke GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "X6851 stock blobs 16.3.0.160" --notes "Blob stock vendor+odm hasil workflow ekstraksi. Isi: proprietary/. Extract pakai scripts/fetch-blobs.sh." --latest=false
+          fi
+          gh release upload "$TAG" blobs-160.tar.zst.part-* SHA256SUMS --clobber
+
+      - name: Commit makefiles hasil generate
+        run: |
+          git config user.name keiwxsh
+          git config user.email keiwxsh@users.noreply.github.com
+          git add .gitignore Android.bp Android.mk X6851-vendor.mk BoardConfigVendor.mk README.md
+          if ! git diff --cached --quiet; then
+            git commit -m "vendor: generate blob makefiles dari stock 16.3.0.160"
+            git push
+          else
+            echo "Tidak ada perubahan makefile"
+          fi
+
+      - name: Log & bersihkan
+        if: always()
+        run: |
+          cp extract.log release.log 2>/dev/null || true
+          rm -rf full.zip inc.zip old img fs dump aosp blobs-160.tar.zst.part-*
+          df -h /
