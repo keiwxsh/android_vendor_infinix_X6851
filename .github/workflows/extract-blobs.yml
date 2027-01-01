@@ -95,12 +95,14 @@ jobs:
 
       - name: Jalankan extract-utils
         run: |
+          set -o pipefail
           mkdir -p aosp/tools aosp/device/infinix aosp/vendor/infinix/X6851
           git clone --depth 1 -b lineage-23.0 https://github.com/LineageOS/android_tools_extract-utils.git aosp/tools/extract-utils
           git clone --depth 1 https://github.com/keiwxsh/android_device_infinix_X6851.git aosp/device/infinix/X6851
           cd aosp/device/infinix/X6851
           PYTHONPATH=../../../tools/extract-utils python3 extract-files.py --keep-dump "$GITHUB_WORKSPACE/dump" 2>&1 | tee "$GITHUB_WORKSPACE/extract.log"
           test -s ../../../vendor/infinix/X6851/X6851-vendor.mk
+          grep -q '^PRODUCT_PACKAGES +=' ../../../vendor/infinix/X6851/X6851-vendor.mk
 
       - name: Salin makefile hasil generate
         run: |
